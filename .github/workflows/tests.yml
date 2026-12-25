@@ -1,147 +1,85 @@
 name: Unity Tests
 
-# `detect` lists the test modes (editmode, playmode) the package has tests for, and `test` runs one job per mode from
-# that list. A mode without tests is left out instead of failing, and with no tests at all `test` is skipped.
 on:
   push:
-    branches:
-      - master
-      - develop
+    branches: [master, develop]
   pull_request:
-    branches:
-      - master
-      - develop
+    branches: [master, develop, 'feature/**']
 
 permissions:
-  checks: write
   contents: read
 
 jobs:
   detect:
-    name: Detect Test Modes
+    name: Detect Unity Test Modes
     runs-on: ubuntu-latest
     outputs:
       modes: ${{ steps.detect.outputs.modes }}
-
+      unity-version: ${{ steps.detect.outputs.unity-version }}
     steps:
-      - name: Checkout repo
+      - name: Checkout package
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Find test modes with tests
+      - name: Verify CI tooling
+        run: |
+          python3 -I .github/scripts/release-tests.py
+          python3 -I .github/scripts/test-prepare-ci.py
+
+      - name: Detect tests
         id: detect
-        run: python3 -I .github/scripts/detect-test-modes.py .
+        run: python3 -I .github/scripts/prepare-ci.py detect .
 
   test:
     name: Test ${{ matrix.testMode }}
     needs: detect
-    if: needs.detect.outputs.modes != '[]'
+    if: >-
+      needs.detect.outputs.modes != '[]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     strategy:
       fail-fast: false
       matrix:
-        projectPath:
-          - empty-unity-project
         testMode: ${{ fromJSON(needs.detect.outputs.modes) }}
-
     steps:
-      - name: Free Disk Space (GitHub Actions)
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
 
-      - name: Checkout repo
+      - name: Checkout package
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Clone empty Unity project
-        run: |
-          git clone https://DanilChizhikov:${{ secrets.PRIVATE_REPO_TOKEN }}@github.com/DanilChizhikov/empty-unity-project.git empty-unity-project
-
-      - name: Copy source into Unity project
-        run: |
-          mkdir -p ${{ matrix.projectPath }}/Assets/sources
-
-          shopt -s dotglob
-
-          for item in *; do
-            case "$item" in
-              ${{ matrix.projectPath }}|.git|.github|.gitignore|.gitattributes)
-                echo "Skipping $item"
-                ;;
-              *)
-                cp -R "$item" ${{ matrix.projectPath }}/Assets/sources/
-                ;;
-            esac
-          done
-
-      - name: Add package dependencies to project manifest
-        shell: bash
-        env:
-          PROJECT_PATH: ${{ matrix.projectPath }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-
-          # The CI project cannot reach the private registry, so each DTech dependency resolves from its public git tag.
-          GIT_REPOSITORIES = {}
-
-          package = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
-          manifest_path = pathlib.Path(os.environ["PROJECT_PATH"]) / "Packages" / "manifest.json"
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-          dependencies = manifest.setdefault("dependencies", {})
-          for name, version in package.get("dependencies", {}).items():
-              if name.startswith("com.dtech."):
-                  repository = GIT_REPOSITORIES.get(name)
-                  if repository is None:
-                      print(f"::error::{name} has no git repository in GIT_REPOSITORIES")
-                      raise SystemExit(1)
-                  dependencies[name] = f"https://github.com/DanilChizhikov/{repository}.git#v{version}"
-              else:
-                  dependencies.setdefault(name, version)
-
-          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          print(json.dumps(dependencies, indent=2))
-          PY
+      - name: Generate Unity test project
+        run: python3 -I .github/scripts/prepare-ci.py prepare . --project ci-project
 
       - name: Run Unity Tests
-        id: tests
+        id: run-tests
         uses: game-ci/unity-test-runner@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         with:
-          unityVersion: 6000.0.63f1
-          projectPath: ${{ matrix.projectPath }}
+          unityVersion: ${{ needs.detect.outputs.unity-version }}
+          projectPath: ci-project
           testMode: ${{ matrix.testMode }}
           artifactsPath: artifacts/${{ matrix.testMode }}
           githubToken: ${{ secrets.GITHUB_TOKEN }}
           checkName: ${{ matrix.testMode }} test results
           customParameters: -buildTarget StandaloneLinux64
 
-      # The mode is in the matrix only because it has tests, so 0 tests here means its assembly did not compile in.
       - name: Assert tests actually ran
-        if: always()
-        shell: bash
+        if: always() && (steps.run-tests.outcome == 'success' || steps.run-tests.outcome == 'failure')
         env:
           TEST_MODE: ${{ matrix.testMode }}
-        run: |
-          file=$(find "artifacts/$TEST_MODE" -name '*-results.xml' 2>/dev/null | head -n 1)
-          if [ -z "$file" ]; then
-            echo "::error::No $TEST_MODE test results XML produced"
-            exit 1
-          fi
-          total=$(grep -o 'total="[0-9]*"' "$file" | head -n 1 | grep -o '[0-9]*')
-          echo "results=$file total=${total:-0}"
-          if [ "${total:-0}" -lt 1 ]; then
-            echo "::error::0 $TEST_MODE tests ran -> a gate excluded the test assembly"
-            exit 1
-          fi
+        run: python3 -I .github/scripts/prepare-ci.py verify "artifacts/$TEST_MODE"
 
       - name: Upload test results
         if: always()
@@ -150,3 +88,34 @@ jobs:
           name: test-results-${{ matrix.testMode }}
           path: artifacts/${{ matrix.testMode }}
           if-no-files-found: ignore
+
+  tests:
+    name: Unity tests
+    needs: [detect, test]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful configured tests
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          MODES: ${{ needs.detect.outputs.modes }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$DETECT_RESULT" != success ]; then
+            echo "::error::Test mode detection failed"
+            exit 1
+          fi
+          if [ "$MODES" = '[]' ]; then
+            echo "No eligible Unity tests in this package"
+            exit 0
+          fi
+          if [ "$FORK_PR" = true ]; then
+            echo "::error::Unity license secrets cannot be used on fork pull requests; a maintainer must test an approved same-repository branch"
+            exit 1
+          fi
+          if [ "$TEST_RESULT" != success ]; then
+            echo "::error::Configured Unity tests did not complete successfully"
+            exit 1
+          fi
